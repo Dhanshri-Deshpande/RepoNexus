@@ -1,11 +1,16 @@
 fastapi
 uvicorn
+watchfiles
 sqlalchemy
 pydantic
 networkx
 gitpython
 psycopg2-binary
+requests
+python-dotenv
 langchain
 langchain-community
+langchain-huggingface
+langchain-text-splitters
 chromadb
 sentence-transformers

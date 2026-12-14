@@ -4,7 +4,7 @@
 
 # RepoNexus
 
-**AI Codebase Digital Twin & Architecture Intelligence Platform**
+**AI Codebase Digital Twin & Repository Intelligence Platform**
 
 ![Python](https://img.shields.io/badge/Python-3.12-3776AB?style=for-the-badge&logo=python&logoColor=white)
 ![FastAPI](https://img.shields.io/badge/FastAPI-Backend-009688?style=for-the-badge&logo=fastapi&logoColor=white)
@@ -195,19 +195,21 @@ flowchart TD
 ## Project Directory Structure
 
 ```text
-gitrepo/
+RepoNexus/
 ├── backend/
 │   ├── ai/
 │   │   └── agent.py                     # Ollama /api/chat client, repetition & grounding guards
 │   ├── analyzer/
 │   │   └── repository_intelligence.py   # Manifests, tech stack, routes, DB, deployment & README extractor
 │   ├── app.py                           # FastAPI application, endpoints, caching & temp repo cleanup
-│   ├── database.py                      # SQLAlchemy PostgreSQL engine & SessionLocal
+│   ├── create_db.py                     # Creates the PostgreSQL digital_twin database if missing
+│   ├── database.py                      # SQLAlchemy PostgreSQL engine & SessionLocal (DATABASE_URL env support)
 │   ├── db_sync.py                       # Syncs RepoFile and RepoEndpoint relational tables
 │   ├── doc_generator.py                 # Snapshot extractor + hybrid deterministic/LLM README generator
 │   ├── graph_builder.py                 # NetworkX DiGraph builder from parsed imports and HTML assets
 │   ├── health_score.py                  # Weighted 0-100 codebase health scoring engine
 │   ├── impact_analysis.py               # Blast radius calculation using nx.ancestors()
+│   ├── main.py                          # Uvicorn launcher (127.0.0.1:8000 with safe reload exclusions)
 │   ├── models.py                        # SQLAlchemy ORM models (Repository, RepoFile, RepoEndpoint, ChatMessage)
 │   ├── parser.py                        # Multi-language AST (Python) & regex parser + 1-line summaries
 │   ├── qa_engine.py                     # ChromaDB chunking, incremental updates, deterministic & hybrid Q&A
@@ -227,6 +229,7 @@ gitrepo/
 │   ├── index.html                       # HTML entry template ("RepoNexus")
 │   ├── package.json                     # Frontend dependencies and Vite scripts
 │   └── vite.config.js                   # Vite + React + Tailwind v4 plugin configuration
+├── run.bat                              # One-click Windows launcher (setup + backend + frontend)
 └── README.md                            # Complete project documentation
 ```
 
@@ -255,7 +258,7 @@ gitrepo/
 - **Python 3.12+**
 - **Node.js 18+** & **npm**
 - **Git** installed on `PATH`
-- **PostgreSQL** running locally with a `digital_twin` database matching `DATABASE_URL` in [`backend/database.py`](backend/database.py)
+- **PostgreSQL** running locally (defaults to `digital_twin` in [`backend/database.py`](backend/database.py), configurable via `DATABASE_URL`)
 - **Ollama** installed and running locally at `http://localhost:11434`
 
 ### 1. Pull the Local AI Model
@@ -264,21 +267,33 @@ ollama pull qwen2.5-coder:7b
 ```
 *(Recommended for 8 GB+ GPU VRAM / 16–24 GB RAM. You can override the model or Ollama host anytime with `AI_MODEL` and `OLLAMA_BASE_URL` environment variables.)*
 
-### 2. Start the Backend Server (`backend/`)
+### 2. Quick Launch (Windows)
+Run [`run.bat`](run.bat) from the project root to automatically verify/install dependencies, ensure the `digital_twin` PostgreSQL database exists, and launch both the backend and frontend servers:
+```powershell
+.\run.bat
+```
+- Backend API: **`http://127.0.0.1:8000`**
+- React Frontend: **`http://localhost:5173`**
+
+### 3. Manual Setup (Backend & Frontend)
+
+#### Start the Backend Server (`backend/`)
 ```powershell
 cd backend
 python -m venv venv
 .\venv\Scripts\Activate.ps1
-pip install -r requirements.txt
-# If setting up on a fresh machine, also ensure these runtime packages are present:
-pip install requests langchain-huggingface langchain-text-splitters watchfiles
+python -m pip install -r requirements.txt
 
-# Start FastAPI (avoid wildcard * in --reload-exclude on PowerShell)
-.\venv\Scripts\python.exe -m uvicorn app:app --reload --reload-exclude "$PWD\repos" --reload-exclude "$PWD\chroma_db"
+# Optional: override PostgreSQL connection if not using local defaults
+# $env:DATABASE_URL="postgresql+psycopg2://postgres:YOUR_PASSWORD@localhost:5432/digital_twin"
+
+# Create PostgreSQL database (if it doesn't exist yet) and start FastAPI
+python create_db.py
+python main.py
 ```
 Backend runs at **`http://127.0.0.1:8000`**. On startup, SQLAlchemy automatically creates all required tables (`repositories`, `repo_files`, `repo_endpoints`, `chat_messages`).
 
-### 3. Start the Frontend App (`frontend/`)
+#### Start the Frontend App (`frontend/`)
 Open a second terminal:
 ```powershell
 cd frontend
