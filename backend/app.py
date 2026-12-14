@@ -1,4 +1,5 @@
 import os
+import re
 import shutil
 import subprocess
 from contextlib import asynccontextmanager
@@ -54,6 +55,52 @@ def get_db():
         db.close()
 
 
+def _strip_repo_prefix(file_path: str) -> str:
+    return re.sub(r"^repos/\d+/", "", (file_path or "").replace("\\", "/"))
+
+
+def _serialize_graph_data(graph) -> dict:
+    """Serialize a NetworkX DiGraph into Vis.js nodes and edges with import metadata."""
+    nodes, edges, node_ids = [], [], {}
+    raw_nodes = list(graph.nodes())
+    basename_counts = {}
+    for node in raw_nodes:
+        base = os.path.basename(node)
+        basename_counts[base] = basename_counts.get(base, 0) + 1
+
+    for idx, node in enumerate(raw_nodes):
+        node_ids[node] = idx + 1
+        rel = _strip_repo_prefix(node)
+        base = os.path.basename(rel)
+        if basename_counts.get(base, 0) > 1:
+            parts = rel.split("/")
+            label = "/".join(parts[-2:]) if len(parts) >= 2 else rel
+        else:
+            label = base
+        nodes.append({"id": idx + 1, "label": label, "title": rel})
+
+    for source, target, data in graph.edges(data=True):
+        from_id = node_ids.get(source)
+        to_id = node_ids.get(target)
+        import_list = data.get("imports", []) if isinstance(data, dict) else []
+        tooltip_lines = [
+            f"L{imp['line']}: {imp['statement']}" if imp.get("line") else imp.get("statement", "")
+            for imp in import_list
+            if imp.get("statement")
+        ]
+        edges.append({
+            "id": f"{from_id}->{to_id}",
+            "from": from_id,
+            "to": to_id,
+            "source_file": _strip_repo_prefix(source),
+            "target_file": _strip_repo_prefix(target),
+            "imports": import_list,
+            "title": "\n".join(tooltip_lines) if tooltip_lines else None,
+        })
+
+    return {"nodes": nodes, "edges": edges}
+
+
 class RepoRequest(BaseModel):
     github_url: str
 
@@ -103,6 +150,14 @@ def analyze_repo(request: RepoRequest, db: Session = Depends(get_db)):
     has_file_rows = bool(
         existing and db.query(RepoFile.id).filter(RepoFile.repo_id == existing.id).first() is not None
     )
+    has_edge_imports = bool(
+        existing
+        and existing.graph_data
+        and (
+            not existing.graph_data.get("edges")
+            or any("imports" in e for e in existing.graph_data.get("edges", []))
+        )
+    )
 
     if (
         existing
@@ -111,7 +166,7 @@ def analyze_repo(request: RepoRequest, db: Session = Depends(get_db)):
         and chroma_exists
         and has_file_rows
         and existing.health_report is not None
-        and existing.graph_data is not None
+        and has_edge_imports
         and existing.analysis_snapshot is not None
     ):
         return {
@@ -167,14 +222,7 @@ def analyze_repo(request: RepoRequest, db: Session = Depends(get_db)):
 
                 parsed_files = parse_repository(path)
                 graph = build_dependency_graph(parsed_files)
-
-                nodes, edges, node_ids = [], [], {}
-                for idx, node in enumerate(graph.nodes()):
-                    node_ids[node] = idx + 1
-                    nodes.append({"id": idx + 1, "label": os.path.basename(node), "title": node})
-                for source, target in graph.edges():
-                    edges.append({"from": node_ids.get(source), "to": node_ids.get(target)})
-                repo_entry.graph_data = {"nodes": nodes, "edges": edges}
+                repo_entry.graph_data = _serialize_graph_data(graph)
 
                 snapshot = extract_analysis_snapshot(path)
                 repo_entry.analysis_snapshot = snapshot
@@ -260,19 +308,32 @@ def predict_impact(request: ImpactRequest, db: Session = Depends(get_db)):
         if from_id in node_lookup and to_id in node_lookup:
             graph.add_edge(node_lookup[from_id], node_lookup[to_id])
 
+    target_query = request.target_file.strip().replace("\\", "/").lstrip("./")
     target_node = None
     for node in graph.nodes():
-        if request.target_file in node:
+        clean_node = _strip_repo_prefix(node)
+        if clean_node == target_query or node.replace("\\", "/") == target_query:
             target_node = node
             break
+    if not target_node:
+        for node in graph.nodes():
+            clean_node = _strip_repo_prefix(node)
+            if clean_node.endswith("/" + target_query):
+                target_node = node
+                break
+    if not target_node:
+        for node in graph.nodes():
+            if target_query in node.replace("\\", "/"):
+                target_node = node
+                break
 
     if not target_node:
         return {"error": "Target file not found in repository graph"}
 
-    affected_files = impact_analysis(graph, target_node)
+    affected_files = [_strip_repo_prefix(f) for f in impact_analysis(graph, target_node)]
 
     return {
-        "target_file": target_node,
+        "target_file": _strip_repo_prefix(target_node),
         "affected_files": affected_files,
         "risk_level": "HIGH" if len(affected_files) > 5 else ("MEDIUM" if len(affected_files) > 2 else "LOW"),
     }
@@ -301,12 +362,12 @@ def get_health_score(repo_id: int, db: Session = Depends(get_db)):
 
 
 @app.get("/graph/{repo_id}")
-def get_graph_data(repo_id: int, db: Session = Depends(get_db)):
+def get_graph_data(repo_id: int, refresh: bool = False, db: Session = Depends(get_db)):
     repo_entry = db.query(Repository).filter(Repository.id == repo_id).first()
 
     repo_path = os.path.join("repos", str(repo_id))
     if not os.path.exists(repo_path):
-        if repo_entry and repo_entry.graph_data:
+        if not refresh and repo_entry and repo_entry.graph_data:
             return repo_entry.graph_data
         if repo_entry and repo_entry.github_url:
             try:
@@ -314,14 +375,7 @@ def get_graph_data(repo_id: int, db: Session = Depends(get_db)):
                 parsed_files = parse_repository(cloned_path)
                 graph = build_dependency_graph(parsed_files)
 
-                nodes, edges, node_ids = [], [], {}
-                for idx, node in enumerate(graph.nodes()):
-                    node_ids[node] = idx + 1
-                    nodes.append({"id": idx + 1, "label": os.path.basename(node), "title": node})
-                for source, target in graph.edges():
-                    edges.append({"from": node_ids.get(source), "to": node_ids.get(target)})
-
-                graph_data = {"nodes": nodes, "edges": edges}
+                graph_data = _serialize_graph_data(graph)
                 repo_entry.graph_data = graph_data
                 db.commit()
                 return graph_data
@@ -335,14 +389,7 @@ def get_graph_data(repo_id: int, db: Session = Depends(get_db)):
         parsed_files = parse_repository(repo_path)
         graph = build_dependency_graph(parsed_files)
 
-        nodes, edges, node_ids = [], [], {}
-        for idx, node in enumerate(graph.nodes()):
-            node_ids[node] = idx + 1
-            nodes.append({"id": idx + 1, "label": os.path.basename(node), "title": node})
-        for source, target in graph.edges():
-            edges.append({"from": node_ids.get(source), "to": node_ids.get(target)})
-
-        graph_data = {"nodes": nodes, "edges": edges}
+        graph_data = _serialize_graph_data(graph)
         if repo_entry:
             repo_entry.graph_data = graph_data
             db.commit()

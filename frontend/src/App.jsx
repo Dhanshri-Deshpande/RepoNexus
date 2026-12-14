@@ -1,6 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Network as VisNetwork } from 'vis-network';
-import { Network, FileText, Radar, Activity, Target, Flame, Bot, Send, Copy, Check, Download, Maximize2, Minimize2 } from 'lucide-react';
+import { Network, FileText, Radar, Activity, Target, Flame, Bot, Send, Copy, Check, Download, Maximize2, Minimize2, X, ArrowRight, RefreshCw } from 'lucide-react';
 import { motion, AnimatePresence } from 'framer-motion';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
@@ -167,8 +167,10 @@ const App = () => {
 
   // Graph State
   const [graphRefreshKey, setGraphRefreshKey] = useState(0);
+  const forceGraphRefreshRef = useRef(false);
   const [graphError, setGraphError] = useState(null);
   const [isGraphLoading, setIsGraphLoading] = useState(false);
+  const [selectedEdge, setSelectedEdge] = useState(null);
 
   // Load chat history from localStorage when repoId changes
   useEffect(() => {
@@ -206,8 +208,12 @@ const App = () => {
     const timer = setTimeout(async () => {
       setIsGraphLoading(true);
       setGraphError(null);
+      setSelectedEdge(null);
       try {
-        const res = await fetch(`http://127.0.0.1:8000/graph/${repoId}`);
+        const shouldRefresh = forceGraphRefreshRef.current;
+        forceGraphRefreshRef.current = false;
+        const refreshParam = shouldRefresh ? '?refresh=true' : '';
+        const res = await fetch(`http://127.0.0.1:8000/graph/${repoId}${refreshParam}`);
         const data = await res.json();
 
         if (cancelled || !graphRef.current) return;
@@ -227,6 +233,17 @@ const App = () => {
           networkInstance.current = null;
         }
 
+        const normalizedEdges = (data.edges || []).map((edge) => ({
+          ...edge,
+          id: edge.id || `${edge.from}->${edge.to}`,
+        }));
+        const graphPayload = {
+          nodes: data.nodes,
+          edges: normalizedEdges,
+        };
+        const nodeById = new Map((data.nodes || []).map((n) => [n.id, n]));
+        const edgeById = new Map(normalizedEdges.map((e) => [e.id, e]));
+
         const baseNodes = {
           shape: 'box',
           margin: 10,
@@ -239,11 +256,15 @@ const App = () => {
           font: { color: '#a7f3d0' },
         };
         const baseEdges = {
-          color: '#52525b',
-          arrows: { to: { enabled: true, scaleFactor: 0.6 } },
+          color: { color: '#52525b', highlight: '#10b981', hover: '#34d399' },
+          width: 1.5,
+          hoverWidth: 1.5,
+          selectionWidth: 2.5,
+          arrows: { to: { enabled: true, scaleFactor: 0.7 } },
         };
 
         const hierarchicalOptions = {
+          interaction: { hover: true, tooltipDelay: 150 },
           layout: {
             hierarchical: {
               enabled: true,
@@ -262,16 +283,34 @@ const App = () => {
         };
 
         try {
-          networkInstance.current = new VisNetwork(graphRef.current, data, hierarchicalOptions);
+          networkInstance.current = new VisNetwork(graphRef.current, graphPayload, hierarchicalOptions);
         } catch {
           // Fallback for cyclic dependency graphs where hierarchical directed sort fails
-          networkInstance.current = new VisNetwork(graphRef.current, data, {
+          networkInstance.current = new VisNetwork(graphRef.current, graphPayload, {
+            interaction: { hover: true, tooltipDelay: 150 },
             layout: { hierarchical: false },
             edges: { ...baseEdges, smooth: true },
             nodes: baseNodes,
             physics: { enabled: true, stabilization: { iterations: 120 } },
           });
         }
+
+        networkInstance.current.on('click', (params) => {
+          if (params.edges && params.edges.length > 0 && (!params.nodes || params.nodes.length === 0)) {
+            const edgeObj = edgeById.get(params.edges[0]);
+            if (edgeObj) {
+              const fromNode = nodeById.get(edgeObj.from);
+              const toNode = nodeById.get(edgeObj.to);
+              setSelectedEdge({
+                ...edgeObj,
+                sourcePath: (edgeObj.source_file || fromNode?.title || fromNode?.label || '').replace(/^repos[\\/]\d+[\\/]/, ''),
+                targetPath: (edgeObj.target_file || toNode?.title || toNode?.label || '').replace(/^repos[\\/]\d+[\\/]/, ''),
+              });
+              return;
+            }
+          }
+          setSelectedEdge(null);
+        });
 
         setTimeout(() => {
           if (!cancelled && networkInstance.current) {
@@ -307,6 +346,7 @@ const App = () => {
     setIsScanning(true);
     setDocMarkdown(null);
     setImpactData(null);
+    setSelectedEdge(null);
     setLoadingStage('Fetching metadata...');
     
     try {
@@ -633,6 +673,64 @@ const App = () => {
                     </div>
                   )}
                 </div>
+
+                {repoId && !isGraphLoading && !graphError && (
+                  selectedEdge ? (
+                    <div className="mt-3 rounded-lg border border-brand-accent/40 bg-black/50 p-3 text-xs">
+                      <div className="flex items-center justify-between gap-2 mb-2">
+                        <div className="flex items-center gap-1.5 font-mono text-white/90 truncate">
+                          <span className="text-brand-accent">{selectedEdge.sourcePath}</span>
+                          <ArrowRight size={13} className="text-white/50 shrink-0" />
+                          <span className="text-emerald-300">{selectedEdge.targetPath}</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setSelectedEdge(null)}
+                          className="text-white/50 hover:text-white p-0.5 rounded transition-colors"
+                          aria-label="Close edge import details"
+                        >
+                          <X size={14} />
+                        </button>
+                      </div>
+                      {selectedEdge.imports && selectedEdge.imports.length > 0 ? (
+                        <div className="space-y-1.5 max-h-28 overflow-y-auto pr-1">
+                          {selectedEdge.imports.map((imp, idx) => (
+                            <div
+                              key={idx}
+                              className="flex items-start gap-2 rounded bg-brand-dark/90 border border-white/10 px-2.5 py-1.5 font-mono"
+                            >
+                              {imp.line ? (
+                                <span className="text-[11px] text-brand-accent/80 shrink-0 select-none">
+                                  L{imp.line}
+                                </span>
+                              ) : null}
+                              <code className="text-emerald-200 break-all">{imp.statement}</code>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <div className="flex items-center justify-between gap-2 text-white/60">
+                          <span>Exact import statements are not cached for this older scan.</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              forceGraphRefreshRef.current = true;
+                              setGraphRefreshKey((prev) => prev + 1);
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded bg-brand-accent/15 border border-brand-accent/40 text-brand-accent hover:bg-brand-accent/25 transition-colors shrink-0"
+                          >
+                            <RefreshCw size={12} />
+                            Refresh Graph
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="mt-2.5 text-xs text-white/50">
+                      Tip: Click any dependency arrow in the graph to inspect the exact import statement that created it.
+                    </p>
+                  )
+                )}
               </motion.div>
 
               {/* INNOVATION 3: Impact Analysis */}
