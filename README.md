@@ -268,12 +268,13 @@ ollama pull qwen2.5-coder:7b
 *(Recommended for 8 GB+ GPU VRAM / 16–24 GB RAM. You can override the model or Ollama host anytime with `AI_MODEL` and `OLLAMA_BASE_URL` environment variables.)*
 
 ### 2. Quick Launch (Windows)
-Run [`run.bat`](run.bat) from the project root to automatically verify/install dependencies, ensure the `digital_twin` PostgreSQL database exists, and launch both the backend and frontend servers:
+Run [`run.bat`](run.bat) from the project root to automatically start Ollama (if installed), ensure `qwen2.5-coder:7b` is available and preloaded, verify/install dependencies, ensure the `digital_twin` PostgreSQL database exists, and launch both the backend and frontend servers—no need to run the LLM separately:
 ```powershell
 .\run.bat
 ```
 - Backend API: **`http://127.0.0.1:8000`**
 - React Frontend: **`http://localhost:5173`**
+- Local LLM: Automatically started and warmed in the background by Ollama (`AI_MODEL` / `OLLAMA_BASE_URL` supported)
 
 ### 3. Manual Setup (Backend & Frontend)
 

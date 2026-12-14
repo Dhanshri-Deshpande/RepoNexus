@@ -1,7 +1,14 @@
 import os
 import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+from typing import Any, Dict, List
+from urllib.parse import urlparse
+
 import requests
-from typing import List, Dict, Any
 
 def _is_repetitive(text: str) -> bool:
     """Detect infinite repetition loops from small local LLMs."""
@@ -77,14 +84,168 @@ def _is_ungrounded(answer: str, grounding_meta: Dict[str, Any] | None) -> bool:
     return False
 
 
+def _find_ollama_executable() -> str | None:
+    """Locate the Ollama CLI binary on PATH or standard Windows install paths."""
+    found = shutil.which("ollama")
+    if found:
+        return found
+    if os.name == "nt":
+        candidates = [
+            os.path.join(os.environ.get("LOCALAPPDATA", ""), "Programs", "Ollama", "ollama.exe"),
+            os.path.join(os.environ.get("ProgramFiles", ""), "Ollama", "ollama.exe"),
+        ]
+        for candidate in candidates:
+            if candidate and os.path.exists(candidate):
+                return candidate
+    return None
+
+
+def _is_local_ollama_url(base_url: str) -> bool:
+    host = (urlparse(base_url).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "0.0.0.0", "::1")
+
+
 class RepoRiskAgent:
     def __init__(self):
-        # Fallback to localhost ollama for local development
-        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://localhost:11434")
+        # Fallback to 127.0.0.1 Ollama for local development (avoids Windows localhost IPv6 lookup delay)
+        self.ollama_base_url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/")
         self.model = os.getenv("AI_MODEL", "qwen2.5-coder:7b")
-    
+        self._warmup_lock = threading.Lock()
+        self._warmup_started = False
+
+    def _is_server_reachable(self, timeout: float = 2.0) -> bool:
+        try:
+            res = requests.get(f"{self.ollama_base_url}/api/tags", timeout=timeout)
+            return res.status_code == 200
+        except requests.RequestException:
+            return False
+
+    def ensure_ollama_server(self, wait_seconds: int = 15) -> bool:
+        """Start `ollama serve` in the background if local Ollama is not already running."""
+        if self._is_server_reachable():
+            return True
+
+        if not _is_local_ollama_url(self.ollama_base_url):
+            return False
+
+        ollama_exe = _find_ollama_executable()
+        if not ollama_exe:
+            print("[Ollama] Executable not found on PATH. Install Ollama to enable local AI inference.")
+            return False
+
+        print(f"[Ollama] Starting local server via {ollama_exe}...")
+        popen_kwargs: Dict[str, Any] = {
+            "stdout": subprocess.DEVNULL,
+            "stderr": subprocess.DEVNULL,
+        }
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = (
+                getattr(subprocess, "DETACHED_PROCESS", 0)
+                | getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+        else:
+            popen_kwargs["start_new_session"] = True
+
+        try:
+            subprocess.Popen([ollama_exe, "serve"], **popen_kwargs)
+        except Exception as e:
+            print(f"[Ollama] Failed to launch server: {e}")
+            return False
+
+        deadline = time.time() + wait_seconds
+        while time.time() < deadline:
+            if self._is_server_reachable(timeout=1.5):
+                print("[Ollama] Server is online.")
+                return True
+            time.sleep(0.5)
+
+        print("[Ollama] Timed out waiting for server to respond.")
+        return False
+
+    def _model_matches(self, installed_name: str) -> bool:
+        target = self.model.lower()
+        installed = installed_name.lower()
+        return installed == target or (":" not in target and installed == f"{target}:latest")
+
+    def ensure_model_available(self, pull_if_missing: bool = True) -> bool:
+        """Ensure the configured Ollama model is downloaded locally."""
+        if not self.ensure_ollama_server():
+            return False
+
+        try:
+            res = requests.get(f"{self.ollama_base_url}/api/tags", timeout=5)
+            res.raise_for_status()
+            models = [m.get("name", "") for m in (res.json().get("models") or [])]
+            if any(self._model_matches(m) for m in models):
+                return True
+        except requests.RequestException as e:
+            print(f"[Ollama] Could not query installed models: {e}")
+            return False
+
+        if not pull_if_missing:
+            return False
+
+        ollama_exe = _find_ollama_executable()
+        if not ollama_exe:
+            return False
+
+        print(f"[Ollama] Pulling model '{self.model}' (first-time setup)...")
+        try:
+            subprocess.run([ollama_exe, "pull", self.model], check=True)
+            return True
+        except Exception as e:
+            print(f"[Ollama] Failed to pull model '{self.model}': {e}")
+            return False
+
+    def _is_model_loaded(self) -> bool:
+        try:
+            res = requests.get(f"{self.ollama_base_url}/api/ps", timeout=2)
+            if res.status_code != 200:
+                return False
+            running = res.json().get("models") or []
+            return any(
+                self._model_matches(m.get("name", ""))
+                and int(m.get("context_length") or 0) >= 8192
+                for m in running
+            )
+        except requests.RequestException:
+            return False
+
+    def warm_model(self, async_load: bool = True) -> None:
+        """Preload the configured model into Ollama memory so first Q&A/Doc request is fast."""
+        def _load():
+            if self._is_model_loaded():
+                return
+            try:
+                print(f"[Ollama] Preloading '{self.model}' into memory...")
+                requests.post(
+                    f"{self.ollama_base_url}/api/generate",
+                    json={
+                        "model": self.model,
+                        "keep_alive": "30m",
+                        "options": {"num_ctx": 8192},
+                    },
+                    timeout=180,
+                )
+                print(f"[Ollama] Model '{self.model}' is warm and ready.")
+            except Exception as e:
+                print(f"[Ollama] Warmup skipped: {e}")
+
+        if not async_load:
+            _load()
+            return
+
+        with self._warmup_lock:
+            if self._warmup_started:
+                return
+            self._warmup_started = True
+        threading.Thread(target=_load, daemon=True).start()
+
     def _generate(self, prompt: str, system: str = "", num_predict: int = 4096, timeout: int = 120) -> str:
         """Helper to send request to self-hosted LLM (Ollama)."""
+        if not self._is_server_reachable(timeout=1.5):
+            self.ensure_ollama_server()
+
         url = f"{self.ollama_base_url}/api/chat"
         messages = []
         if system:
@@ -95,6 +256,7 @@ class RepoRiskAgent:
             "model": self.model,
             "messages": messages,
             "stream": False,
+            "keep_alive": "30m",
             "options": {
                 "num_ctx": 8192,
                 "num_predict": num_predict,
@@ -196,3 +358,26 @@ class RepoRiskAgent:
 
 # Singleton instance
 agent = RepoRiskAgent()
+
+
+def ensure_llm_ready(warm_async: bool = True, pull_if_missing: bool = True) -> bool:
+    """Ensure local Ollama server and model are available and warmed up."""
+    def _setup() -> bool:
+        ready = agent.ensure_model_available(pull_if_missing=pull_if_missing)
+        if ready:
+            agent.warm_model(async_load=warm_async)
+        return ready
+
+    if warm_async:
+        threading.Thread(target=_setup, daemon=True).start()
+        return True
+    return _setup()
+
+
+if __name__ == "__main__":
+    if "--ensure" in sys.argv:
+        ok = agent.ensure_model_available(pull_if_missing=True)
+        if ok:
+            print(f"[Ollama] Ready with model '{agent.model}'.")
+        else:
+            print(f"[Ollama] Warning: '{agent.model}' is not available; deterministic fallbacks will be used.")

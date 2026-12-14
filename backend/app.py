@@ -1,6 +1,7 @@
 import os
 import shutil
 import subprocess
+from contextlib import asynccontextmanager
 
 from fastapi import Depends, FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -22,7 +23,19 @@ with engine.begin() as conn:
     conn.execute(text("ALTER TABLE repositories ADD COLUMN IF NOT EXISTS analysis_snapshot JSON"))
     conn.execute(text("ALTER TABLE repositories ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()"))
 
-app = FastAPI()
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    try:
+        from ai.agent import ensure_llm_ready
+
+        ensure_llm_ready(warm_async=True, pull_if_missing=False)
+    except Exception as e:
+        print(f"Warning: Could not pre-initialize Ollama LLM: {e}")
+    yield
+
+
+app = FastAPI(lifespan=lifespan)
 
 app.add_middleware(
     CORSMiddleware,

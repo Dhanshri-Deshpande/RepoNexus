@@ -58,15 +58,21 @@ if not exist "frontend\node_modules" (
     popd
 )
 
-echo [1/2] Starting FastAPI Backend Server...
+echo [1/3] Ensuring Local LLM (Ollama) is running...
+pushd backend
+.\venv\Scripts\python.exe -m ai.agent --ensure
+popd
+
+echo [2/3] Starting FastAPI Backend Server...
 start "RepoNexus Backend Server" cmd /k "cd /d ""%~dp0backend"" && .\venv\Scripts\python.exe create_db.py && .\venv\Scripts\python.exe main.py"
 
-echo [2/2] Starting React Frontend Server...
+echo [3/3] Starting React Frontend Server...
 start "RepoNexus Frontend Server" cmd /k "cd /d ""%~dp0frontend"" && npm run dev"
 
 echo.
 echo RepoNexus servers are starting in separate windows:
 echo - Backend API:    http://127.0.0.1:8000
 echo - React Frontend: http://localhost:5173
+echo - Local LLM:      Auto-started & warming up via Ollama
 echo.
 pause
