@@ -1,0 +1,14 @@
+@import "tailwindcss";
+
+@theme {
+  --color-brand-light: #a7f3d0;
+  --color-brand-dark: #09090b;
+  --color-brand-muted: #18181b;
+  --color-brand-accent: #10b981;
+}
+
+body {
+  margin: 0;
+  background-color: var(--color-brand-dark);
+  color: #ffffff;
+}

@@ -1,0 +1,11 @@
+fastapi
+uvicorn
+sqlalchemy
+pydantic
+networkx
+gitpython
+psycopg2-binary
+langchain
+langchain-community
+chromadb
+sentence-transformers
